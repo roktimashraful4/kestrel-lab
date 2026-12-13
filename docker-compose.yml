@@ -1,0 +1,135 @@
+# Kestrel Market companion lab. Use the Makefile: `make help`.
+x-app: &app
+  build: .
+  restart: unless-stopped
+  environment: &appenv
+    DATABASE_URL: postgresql://kestrel:kestrel@db:5432/kestrel
+    REPLICA_URL: ${REPLICA_URL:-}
+    REDIS_URL: redis://cache:6379/0
+    WORK_MS: ${WORK_MS:-20}
+    CACHE: ${CACHE:-off}
+    REVIEW_SUMMARY: ${REVIEW_SUMMARY:-stored}
+    QUEUE: ${QUEUE:-off}
+    RETRY: ${RETRY:-none}
+    FIX: ${FIX:-lock}
+    READ_PRODUCTS_FROM_REPLICA: ${READ_PRODUCTS_FROM_REPLICA:-off}
+    EMAIL_SEND_MS: ${EMAIL_SEND_MS:-800}
+  cpus: 1.0
+  depends_on: [db, cache]
+
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: kestrel
+      POSTGRES_PASSWORD: kestrel
+      POSTGRES_DB: kestrel
+      PGDATA: /var/lib/postgresql/data
+    command: ["postgres", "-c", "wal_level=replica", "-c", "max_wal_senders=5", "-c", "shared_buffers=256MB"]
+    ports: ["${POSTGRES_PORT:-5432}:5432"]
+    volumes:
+      - ./db/01-schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./db/02-seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+      - ./db/03-replication.sh:/docker-entrypoint-initdb.d/03-replication.sh:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "kestrel"]
+      interval: 2s
+
+  replica:
+    image: postgres:18
+    profiles: ["replica"]
+    user: postgres
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      POSTGRES_PASSWORD: kestrel
+    entrypoint: ["/replica-entrypoint.sh"]
+    ports: ["${REPLICA_PORT:-5433}:5432"]
+    volumes:
+      - ./db/replica-entrypoint.sh:/replica-entrypoint.sh:ro
+      - replicadata:/var/lib/postgresql/data
+    depends_on: [db]
+
+  cache:
+    image: valkey/valkey:8
+    ports: ["6379:6379"]
+
+  app1:
+    <<: *app
+    environment:
+      <<: *appenv
+      SERVER_NAME: app-1
+  app2:
+    <<: *app
+    profiles: ["lb"]
+    environment:
+      <<: *appenv
+      SERVER_NAME: app-2
+  app3:
+    <<: *app
+    profiles: ["lb"]
+    environment:
+      <<: *appenv
+      SERVER_NAME: app-3
+
+  lb:
+    image: haproxy:3.0
+    ports: ["8080:8080", "8405:8405"]
+    volumes:
+      - ./haproxy/${HAPROXY_CFG:-single}.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on: [app1]
+
+  worker:
+    build: .
+    profiles: ["queue"]
+    restart: unless-stopped
+    command: ["python", "app/worker.py"]
+    environment:
+      DATABASE_URL: postgresql://kestrel:kestrel@db:5432/kestrel
+      REPLICA_URL: ${REPLICA_URL:-}
+      REDIS_URL: redis://cache:6379/0
+      FAIL_EMAIL_RATE: ${FAIL_EMAIL_RATE:-0}
+      EMAIL_SEND_MS: ${EMAIL_SEND_MS:-800}
+    tmpfs:
+      - /worker-logs:size=2m
+    depends_on: [db, cache]
+
+  traffic:
+    build: .
+    profiles: ["traffic"]
+    restart: unless-stopped
+    command: ["python", "tools/traffic.py"]
+    environment:
+      BASE: http://lb:8080
+      REDIS_URL: redis://cache:6379/0
+    depends_on: [lb]
+
+  tools:
+    build: .
+    profiles: ["tools"]
+    environment:
+      DATABASE_URL: postgresql://kestrel:kestrel@db:5432/kestrel
+      REDIS_URL: redis://cache:6379/0
+      BASE: http://lb:8080
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    profiles: ["monitoring"]
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    profiles: ["monitoring"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["${GRAFANA_PORT:-3000}:3000"]
+
+volumes:
+  pgdata:
+  replicadata:

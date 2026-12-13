@@ -1,0 +1,38 @@
+# Kestrel's first alerts (Chapter 12, Table "Kestrel's first alerts") plus Chapter 15's additions.
+groups:
+  - name: kestrel
+    rules:
+      - alert: CheckoutFailures
+        expr: |
+          sum(rate(kestrel_requests_total{route="/v1/orders",method="POST",status=~"5.."}[5m]))
+            / sum(rate(kestrel_requests_total{route="/v1/orders",method="POST"}[5m])) > 0.01
+        for: 5m
+        labels: {severity: page}
+        annotations: {summary: "More than 1% of checkouts failing for 5 minutes", runbook: "Check RED for /v1/orders, recent changes, one failed request ID"}
+      - alert: ProductPageLatency
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(kestrel_request_seconds_bucket{route="/v1/products/{pid}"}[5m]))) > 0.5
+        for: 10m
+        labels: {severity: page}
+        annotations: {summary: "Product page p99 above 500 ms for 10 minutes"}
+      - alert: DeadLetters
+        expr: kestrel_dead_letters > 0
+        labels: {severity: ticket}
+        annotations: {summary: "Messages in the dead-letter queue: each one is a bug"}
+      - alert: EmailQueueStuck
+        expr: kestrel_queue_oldest_seconds > 600
+        labels: {severity: page}
+        annotations: {summary: "Oldest confirmation waiting more than 10 minutes (Mystery 5)"}
+      - alert: ReplicaLag
+        expr: kestrel_replica_lag_seconds > 5
+        for: 5m
+        labels: {severity: page}
+        annotations: {summary: "Read replica more than 5 seconds behind (Mystery 2)"}
+      - alert: FewHealthyServers
+        expr: sum(haproxy_server_status{proxy="kestrel",state="UP"}) < 2
+        labels: {severity: page}
+        annotations: {summary: "Fewer than 2 healthy servers behind the load balancer (Mystery 4)"}
+      - alert: WorkerDiskFull
+        expr: kestrel_worker_disk_used_ratio > 0.95
+        labels: {severity: page}
+        annotations: {summary: "Worker log disk above 95% (Mystery 5)"}
